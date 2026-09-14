@@ -1,4 +1,5 @@
 use brk_error::Result;
+use serde::{Deserialize, Serialize};
 use brk_types::{
     EmptyOutputIndex, Height, OpReturnIndex, OutputType, P2AAddrIndex, P2MSOutputIndex,
     P2PK33AddrIndex, P2PK65AddrIndex, P2PKHAddrIndex, P2SHAddrIndex, P2TRAddrIndex,
@@ -12,7 +13,7 @@ use crate::{Stores, Vecs};
 /// Pipeline-wide length/count snapshot. Lengths semantics:
 /// `bound.f = N` means positions `0..N` are fully written; readers
 /// reject `pos >= bound.f`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lengths {
     pub empty_output_index: EmptyOutputIndex,
     pub height: Height,

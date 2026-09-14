@@ -46,6 +46,10 @@ pub use safe_lengths::SafeLengths;
 pub use stores::Stores;
 pub use vecs::*;
 
+/// See the `BRK_FORCE_WALKBACK_BLOCKS` handling in [`Indexer::index`].
+static FORCE_WALKBACK_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct Indexer<M: StorageMode = Rw> {
     path: PathBuf,
     pub vecs: Vecs<M>,
@@ -64,6 +68,14 @@ impl<M: StorageMode> Indexer<M> {
     /// answers against this loaded snapshot.
     pub fn safe_lengths(&self) -> Lengths {
         self.safe_lengths.load()
+    }
+
+    /// Lower the safe-lengths snapshot to at most `starting` (fieldwise).
+    /// Used by the computer to resume a recompute obligation that a previous
+    /// process persisted but did not finish (e.g. a walk-back interrupted by
+    /// a restart): every section then truncates and recomputes from there.
+    pub fn lower_safe_lengths_before(&self, starting: &Lengths) {
+        self.safe_lengths.lower_before(starting);
     }
 }
 
@@ -176,9 +188,16 @@ impl Indexer {
             // silently behind some auxiliary vecs). Capped at
             // RECOVERY_WALKBACK_LIMIT so it can't be used to silently wipe
             // weeks of data — the bounded retry guarantees still apply.
+            //
+            // One-shot per process: the env var stays in the process
+            // environment for its whole lifetime, and `index()` runs once per
+            // cycle — without this guard every cycle walked back again
+            // (2026-09-13: each new block re-triggered a 328-block walk-back
+            // and a from-genesis cohort rebuild).
             if let Some(force) = std::env::var("BRK_FORCE_WALKBACK_BLOCKS")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
+                && !FORCE_WALKBACK_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 let force = force.min(RECOVERY_WALKBACK_LIMIT);
                 let mut forced: u32 = 0;
@@ -192,7 +211,7 @@ impl Indexer {
                     }
                 }
                 warn!(
-                    "BRK_FORCE_WALKBACK_BLOCKS={force} applied; recovery loop starts at {target:?} (pre-decremented {forced} block(s))",
+                    "BRK_FORCE_WALKBACK_BLOCKS={force} applied (one-shot for this process); recovery loop starts at {target:?} (pre-decremented {forced} block(s))",
                 );
             }
             let mut walked_back: u32 = 0;

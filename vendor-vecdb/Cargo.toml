@@ -210,3 +210,9 @@ version = "0.11"
 
 [dev-dependencies.tempfile]
 version = "3.27.0"
+
+
+[[test]]
+name = "truncate_rewrite_probe"
+path = "tests/truncate_rewrite_probe.rs"
+required-features = ["pco"]

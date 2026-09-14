@@ -1,6 +1,11 @@
 #![doc = include_str!("../README.md")]
 
-use std::{fs, path::Path, thread, time::Instant};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    thread,
+    time::Instant,
+};
 
 use brk_error::Result;
 use brk_fetcher::Fetcher;
@@ -51,6 +56,9 @@ pub struct Computer<M: StorageMode = Rw> {
     pub outputs: Box<outputs::Vecs<M>>,
     #[traversable(skip)]
     fred: Option<brk_fetcher::Fred>,
+    /// See [`pending_recompute`].
+    #[traversable(skip)]
+    pending_recompute_path: PathBuf,
 }
 
 const VERSION: Version = Version::new(6);
@@ -248,6 +256,7 @@ impl Computer {
             prices,
             outputs,
             fred,
+            pending_recompute_path: computed_path.join(pending_recompute::FILE_NAME),
         };
 
         Self::retain_databases(&computed_path)?;
@@ -303,9 +312,26 @@ impl Computer {
     }
 
     pub fn compute(&mut self, indexer: &Indexer, exit: &Exit) -> Result<()> {
+        // A previous cycle that started rewriting from below the on-disk tip
+        // (reorg, forced walk-back) but never finished — crash, reboot,
+        // SIGTERM mid-cycle — left a marker. Without it the resumed process
+        // would start from the tip and every derived vec past the rewrite
+        // point would keep its stale values forever (2026-09-13 incident).
+        if let Some(pending) = pending_recompute::load(&self.pending_recompute_path) {
+            info!(
+                "Resuming interrupted recompute from height {} (pending marker)",
+                pending.height
+            );
+            indexer.lower_safe_lengths_before(&pending);
+        }
+
         internal::cache_clear_all();
 
         let compute_start = Instant::now();
+
+        // Persist this cycle's starting point BEFORE any section writes, so
+        // an interrupted cycle resumes from the same point. Cleared on success.
+        pending_recompute::store(&self.pending_recompute_path, &indexer.safe_lengths())?;
 
         timed("Computed indexes", || self.indexes.compute(indexer, exit))?;
 
@@ -489,7 +515,105 @@ impl Computer {
         })?;
 
         info!("Total compute time: {:?}", compute_start.elapsed());
+
+        pending_recompute::clear(&self.pending_recompute_path)?;
         Ok(())
+    }
+}
+
+/// Crash-safe record of the `Lengths` a compute cycle started from.
+///
+/// Every section truncates its derived vecs to the cycle's starting lengths
+/// and recomputes from there. That obligation only lived in memory: if the
+/// process died mid-cycle, the next start took the on-disk tip as its
+/// starting point and silently kept stale derived values for the whole
+/// rewritten range. The marker makes the obligation durable.
+mod pending_recompute {
+    use std::{fs, io, path::Path};
+
+    use brk_error::Result;
+    use brk_indexer::Lengths;
+    use tracing::warn;
+
+    pub(super) const FILE_NAME: &str = "pending_recompute_lengths.json";
+
+    pub(super) fn load(path: &Path) -> Option<Lengths> {
+        if !path.exists() {
+            return None;
+        }
+        let parsed = fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Lengths>(&s).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(lengths) => Some(lengths),
+            Err(e) => {
+                warn!("Ignoring unreadable pending-recompute marker {path:?}: {e}");
+                None
+            }
+        }
+    }
+
+    pub(super) fn store(path: &Path, lengths: &Lengths) -> Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(lengths).map_err(io::Error::other)?;
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub(super) fn clear(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use brk_types::Height;
+
+        use super::*;
+
+        #[test]
+        fn round_trip_and_clear() {
+            let dir = std::env::temp_dir().join(format!(
+                "brk_pending_recompute_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(FILE_NAME);
+
+            assert!(load(&path).is_none());
+
+            let lengths = Lengths {
+                height: Height::from(966_541_u32),
+                ..Lengths::default()
+            };
+            store(&path, &lengths).unwrap();
+            assert_eq!(load(&path), Some(lengths.clone()));
+
+            // Overwrite keeps the newest value (the caller lowers first).
+            let lower = Lengths {
+                height: Height::from(1_u32),
+                ..Lengths::default()
+            };
+            store(&path, &lower).unwrap();
+            assert_eq!(load(&path).map(|l| l.height), Some(Height::from(1_u32)));
+
+            clear(&path).unwrap();
+            assert!(load(&path).is_none());
+            clear(&path).unwrap(); // idempotent
+
+            fs::write(&path, b"not json").unwrap();
+            assert!(load(&path).is_none()); // unreadable marker is ignored, not fatal
+
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 
