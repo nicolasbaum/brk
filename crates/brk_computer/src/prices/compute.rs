@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use brk_error::{Error, Result};
 use brk_indexer::{Indexer, Lengths};
-use brk_oracle::{Config, NUM_BINS, Oracle, START_HEIGHT, bin_to_cents, cents_to_bin};
+use brk_oracle::{Config, NUM_BINS, Oracle, START_HEIGHT, TxFilter, bin_to_cents, cents_to_bin};
 use brk_types::{Cents, Height, OutputType, Sats, TxIndex, TxOutIndex, Version};
 use tracing::info;
 use vecdb::{
@@ -30,7 +30,12 @@ impl Vecs {
         // Repair transient oracle mis-locks before aggregating into candles, so
         // a rare multi-block excursion can't render as a deep wick. Open/high/low
         // (and close, lazily) all read the robust series instead of raw spot.
-        compute_robust_price(&mut self.robust_cents, &self.spot.cents.height, exit)?;
+        compute_robust_price(
+            &mut self.robust_cents,
+            &self.spot.cents.height,
+            starting_lengths.height.to_usize(),
+            exit,
+        )?;
 
         // The robust series refines its trailing window as later blocks arrive
         // (a centered filter near the tip is provisional). Rewind the OHLC
@@ -224,17 +229,11 @@ impl Vecs {
 
         let mut ref_bins = Vec::with_capacity(range.len());
 
-        // Cursor avoids per-block PcoVec page decompression for
-        // the tx-indexed first_txout_index lookup.  The accessed
-        // tx_index values (first_tx_index + 1) are strictly increasing
-        // across blocks, so the cursor only advances forward.
-        let mut txout_cursor = indexer.vecs.transactions.first_txout_index.cursor();
-
         // Reusable buffers — avoid per-block allocation
         let mut values: Vec<Sats> = Vec::new();
         let mut output_types: Vec<OutputType> = Vec::new();
 
-        for (idx, _h) in range.enumerate() {
+        for (idx, h) in range.enumerate() {
             // Auxiliary-vec inconsistency safety: the collected height-indexed
             // buffers can be shorter than the requested range after a
             // "Reader stream stopped early" walkback truncates first_tx_index
@@ -249,21 +248,37 @@ impl Vecs {
                 .get(idx + 1)
                 .copied()
                 .unwrap_or(TxIndex::from(total_txs));
-
             let next_out_first = out_firsts
                 .get(idx + 1)
                 .copied()
                 .unwrap_or(TxOutIndex::from(total_outputs))
                 .to_usize();
-            let out_start = if first_tx_index.to_usize() + 1 < next_first_tx_index.to_usize() {
-                let target = first_tx_index.to_usize() + 1;
-                txout_cursor.advance(target - txout_cursor.position());
-                let Some(v) = txout_cursor.next() else { break };
-                v.to_usize()
+
+            let ft = first_tx_index.to_usize();
+            let nft = next_first_tx_index.to_usize().min(total_txs);
+            // Non-coinbase transactions of this block.
+            let n_txs = nft.saturating_sub(ft + 1);
+            // Per-transaction output boundaries: first_txout_index for txs
+            // ft+1 ..= nft. The trailing entry (the next block's coinbase),
+            // when it exists, equals the block's output end.
+            let tx_firsts: Vec<TxOutIndex> = if n_txs > 0 {
+                indexer
+                    .vecs
+                    .transactions
+                    .first_txout_index
+                    .collect_range_at(ft + 1, (nft + 1).min(total_txs))
             } else {
-                next_out_first
+                Vec::new()
             };
+            if tx_firsts.len() < n_txs {
+                break;
+            }
             let out_end = next_out_first;
+            let out_start = tx_firsts
+                .first()
+                .map(|v| v.to_usize())
+                .unwrap_or(out_end)
+                .min(out_end);
 
             indexer
                 .vecs
@@ -276,10 +291,34 @@ impl Vecs {
                 &mut output_types,
             );
 
+            let filter = TxFilter::for_height(h);
+            let bound = |k: usize| -> usize {
+                tx_firsts
+                    .get(k)
+                    .map(|v| v.to_usize())
+                    .unwrap_or(out_end)
+                    .clamp(out_start, out_end)
+                    - out_start
+            };
+
             let mut hist = [0u32; NUM_BINS];
-            for i in 0..values.len() {
-                if let Some(bin) = oracle.output_to_bin(values[i], output_types[i]) {
-                    hist[bin] += 1;
+            for k in 0..n_txs {
+                let s = bound(k);
+                let e = bound(k + 1);
+                if e <= s {
+                    continue;
+                }
+                let has_op_return = filter.drop_op_return
+                    && output_types[s..e]
+                        .iter()
+                        .any(|t| *t == OutputType::OpReturn);
+                if !filter.accepts(e - s, has_op_return) {
+                    continue;
+                }
+                for i in s..e {
+                    if let Some(bin) = oracle.output_to_bin(values[i], output_types[i]) {
+                        hist[bin] += 1;
+                    }
                 }
             }
 
@@ -356,13 +395,21 @@ const ROBUST_MAX_DEV: f64 = 0.04;
 fn compute_robust_price(
     out: &mut EagerVec<PcoVec<Height, Cents>>,
     source: &impl ReadableVec<Height, Cents>,
+    starting_height: usize,
     exit: &Exit,
 ) -> Result<()> {
     let src_len = source.len();
     // Recompute the trailing window (provisional centered values) and, after a
     // reorg, drop any robust entries past the now-shorter source by clamping the
-    // truncation point to `src_len` before backing off by the window.
-    let start = out.len().min(src_len).saturating_sub(ROBUST_HALF_WINDOW);
+    // truncation point to `src_len` before backing off by the window. Also
+    // clamp to the cycle's `starting_height`: after a walk-back the source is
+    // re-derived from that height within the same cycle and may end at the
+    // same length as before, so its length alone can't reveal the rewrite.
+    let start = out
+        .len()
+        .min(src_len)
+        .min(starting_height)
+        .saturating_sub(ROBUST_HALF_WINDOW);
     // Algo version (bump on parameter/logic changes) + source version, so the
     // series recomputes when the oracle prices or this filter change.
     out.validate_and_truncate(Version::new(1) + source.version(), Height::from(start))?;

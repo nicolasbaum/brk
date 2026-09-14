@@ -1,4 +1,5 @@
 use brk_error::Result;
+use brk_oracle::TxFilter;
 use brk_types::{
     Dollars, ExchangeRates, HistoricalPrice, HistoricalPriceEntry, Hour4, INDEX_EPOCH, Timestamp,
 };
@@ -11,7 +12,9 @@ impl Query {
         let mut oracle = self.computer().prices.live_oracle(self.indexer())?;
 
         if let Some(mempool) = self.mempool() {
-            mempool.process_live_outputs(|iter| oracle.process_outputs(iter));
+            mempool.process_live_txs(|txs| {
+                oracle.process_txs(TxFilter::MODERN, txs.map(|outs| outs.into_iter()))
+            });
         }
 
         Ok(oracle.price_dollars())

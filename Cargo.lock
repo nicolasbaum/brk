@@ -568,6 +568,7 @@ dependencies = [
  "brk_error",
  "brk_indexer",
  "brk_mempool",
+ "brk_oracle",
  "brk_reader",
  "brk_rpc",
  "brk_traversable",

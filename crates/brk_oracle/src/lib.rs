@@ -171,6 +171,75 @@ impl Default for Config {
     }
 }
 
+/// Transaction-level payment filter, applied before per-output eligibility.
+///
+/// A whole transaction is dropped when it carries an OP_RETURN output (a data
+/// carrier, not a payment) or fans out to more outputs than the cap (a batch
+/// payout / protocol sweep, not a round-dollar payment). Without this, a wave
+/// of protocol transactions can build a false round-dollar ladder in the EMA
+/// histogram and drag the reference bin onto a stencil alias (observed
+/// 2026-09-12 at height 966_654: locked at real_price / 1.5 for 200+ blocks).
+///
+/// Height-gated so already-stored history stays bit-identical: blocks below
+/// [`TxFilter::START_HEIGHT`] keep the legacy (per-output only) behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxFilter {
+    /// Drop transactions with more outputs than this.
+    pub fanout_cap: Option<usize>,
+    /// Drop transactions carrying any OP_RETURN output.
+    pub drop_op_return: bool,
+}
+
+impl TxFilter {
+    /// Per-output filtering only (the pre-2026-09 behaviour).
+    pub const LEGACY: Self = Self {
+        fanout_cap: None,
+        drop_op_return: false,
+    };
+    /// Fan-out cap (250, matching upstream brk_oracle v4's modern cap) plus the
+    /// OP_RETURN drop. Use for live/mempool streams and for blocks at or above
+    /// [`Self::START_HEIGHT`].
+    pub const MODERN: Self = Self {
+        fanout_cap: Some(250),
+        drop_op_return: true,
+    };
+    /// First height at which [`Self::MODERN`] applies to stored prices. The last
+    /// block where legacy and modern agree within noise before the 2026-09-12
+    /// mis-lock episode.
+    pub const START_HEIGHT: usize = 966_553;
+
+    pub const fn for_height(height: usize) -> Self {
+        if height < Self::START_HEIGHT {
+            Self::LEGACY
+        } else {
+            Self::MODERN
+        }
+    }
+
+    /// Whether a transaction with `n_outputs` outputs (and `has_op_return`) is
+    /// admitted to the histogram.
+    #[inline(always)]
+    pub fn accepts(&self, n_outputs: usize, has_op_return: bool) -> bool {
+        if let Some(cap) = self.fanout_cap
+            && n_outputs > cap
+        {
+            return false;
+        }
+        !(self.drop_op_return && has_op_return)
+    }
+
+    /// Apply the transaction-level rule to one transaction's outputs.
+    #[inline]
+    pub fn accepts_outputs(
+        &self,
+        outputs: impl ExactSizeIterator<Item = (Sats, OutputType)> + Clone,
+    ) -> bool {
+        let has_op_return =
+            self.drop_op_return && outputs.clone().any(|(_, ty)| ty == OutputType::OpReturn);
+        self.accepts(outputs.len(), has_op_return)
+    }
+}
+
 #[derive(Clone)]
 pub struct Oracle {
     histograms: Vec<[u32; NUM_BINS]>,
@@ -208,20 +277,55 @@ impl Oracle {
         }
     }
 
+    /// Process a block with the modern transaction filter (no height gate; for
+    /// height-aware stored computation use [`Self::process_txs`] with
+    /// [`TxFilter::for_height`]).
     pub fn process_block(&mut self, block: &Block) -> f64 {
-        self.process_outputs(
-            block
-                .txdata
-                .iter()
-                .skip(1) // skip coinbase
-                .flat_map(|tx| &tx.output)
-                .map(|txout| {
+        self.process_txs(
+            TxFilter::MODERN,
+            block.txdata.iter().skip(1).map(|tx| {
+                // skip coinbase
+                tx.output.iter().map(|txout| {
                     (
                         Sats::from(txout.value),
                         OutputType::from(&txout.script_pubkey),
                     )
-                }),
+                })
+            }),
         )
+    }
+
+    /// Build one block histogram from per-transaction output iterators,
+    /// applying `filter` at the transaction level and per-output eligibility.
+    pub fn histogram_from_txs<O>(
+        &self,
+        filter: TxFilter,
+        txs: impl IntoIterator<Item = O>,
+    ) -> [u32; NUM_BINS]
+    where
+        O: ExactSizeIterator<Item = (Sats, OutputType)> + Clone,
+    {
+        let mut hist = [0u32; NUM_BINS];
+        for outputs in txs {
+            if !filter.accepts_outputs(outputs.clone()) {
+                continue;
+            }
+            for (sats, ty) in outputs {
+                if let Some(bin) = self.eligible_bin(sats, ty) {
+                    hist[bin] += 1;
+                }
+            }
+        }
+        hist
+    }
+
+    /// Ingest one block given as per-transaction output iterators.
+    pub fn process_txs<O>(&mut self, filter: TxFilter, txs: impl IntoIterator<Item = O>) -> f64
+    where
+        O: ExactSizeIterator<Item = (Sats, OutputType)> + Clone,
+    {
+        let hist = self.histogram_from_txs(filter, txs);
+        self.ingest(&hist)
     }
 
     pub fn process_outputs(&mut self, outputs: impl Iterator<Item = (Sats, OutputType)>) -> f64 {
@@ -336,6 +440,41 @@ mod tests {
         assert_eq!(sats_to_bin(Sats::new(1_000_000_000_000)), None);
         let sats = 10.0_f64.powf(11.995) as u64;
         assert!(sats_to_bin(Sats::new(sats)).is_some());
+    }
+
+    fn outs(n: usize, with_op_return: bool) -> Vec<(Sats, OutputType)> {
+        let mut v = vec![(Sats::new(123_456), OutputType::P2WPKH); n];
+        if with_op_return {
+            v.push((Sats::new(0), OutputType::OpReturn));
+        }
+        v
+    }
+
+    fn count(filter: TxFilter, txs: &[Vec<(Sats, OutputType)>]) -> u32 {
+        let oracle = Oracle::new(1600.0, Config::default());
+        oracle
+            .histogram_from_txs(filter, txs.iter().map(|o| o.iter().copied()))
+            .iter()
+            .sum()
+    }
+
+    #[test]
+    fn tx_filter_drops_fanout_and_op_return() {
+        let txs = vec![outs(2, false), outs(3, true), outs(251, false), outs(250, false)];
+        // legacy: every P2WPKH output counts (OP_RETURN itself is 0 sats → dust-filtered)
+        assert_eq!(count(TxFilter::LEGACY, &txs), 2 + 3 + 251 + 250);
+        // modern: op_return tx and >250 fan-out dropped whole
+        assert_eq!(count(TxFilter::MODERN, &txs), 2 + 250);
+    }
+
+    #[test]
+    fn tx_filter_height_gate() {
+        assert_eq!(TxFilter::for_height(TxFilter::START_HEIGHT - 1), TxFilter::LEGACY);
+        assert_eq!(TxFilter::for_height(TxFilter::START_HEIGHT), TxFilter::MODERN);
+        assert!(TxFilter::LEGACY.accepts(10_000, true));
+        assert!(!TxFilter::MODERN.accepts(1, true));
+        assert!(!TxFilter::MODERN.accepts(251, false));
+        assert!(TxFilter::MODERN.accepts(250, false));
     }
 
     #[test]

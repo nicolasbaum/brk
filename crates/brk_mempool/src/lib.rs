@@ -199,6 +199,22 @@ impl Mempool {
         f(&mut iter)
     }
 
+    /// Live outputs grouped per transaction, for callers that apply
+    /// transaction-level rules (the oracle's `TxFilter`).
+    pub fn process_live_txs<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Iterator<Item = Vec<(Sats, OutputType)>>) -> R,
+    ) -> R {
+        let inner = self.read();
+        let mut iter = inner.txs.values().map(|tx| {
+            tx.output
+                .iter()
+                .map(|txout| (txout.value, txout.type_()))
+                .collect::<Vec<_>>()
+        });
+        f(&mut iter)
+    }
+
     /// Effective fee rate for a live tx: snapshot's chunk rate when
     /// the tx is in the latest snapshot, falling back to the entry's
     /// `fee/vsize` if not yet ingested.

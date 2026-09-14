@@ -14,6 +14,7 @@ tokio = ["dep:tokio", "brk_error/tokio"]
 [dependencies]
 bitcoin = { workspace = true }
 brk_computer = { workspace = true }
+brk_oracle = { workspace = true }
 brk_error = { workspace = true, features = ["jiff", "vecdb"] }
 brk_indexer = { workspace = true }
 brk_mempool = { workspace = true }
